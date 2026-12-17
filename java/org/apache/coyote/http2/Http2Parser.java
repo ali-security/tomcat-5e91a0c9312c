@@ -272,8 +272,20 @@ class Http2Parser {
         swallowPayload(streamId, FrameType.HEADERS.getId(), padLength, true, buffer);
 
         if (Flags.isEndOfHeaders(flags)) {
+            // The headers are validated once complete
             onHeadersComplete(streamId);
         } else {
+            // Validate the headers so far
+            try {
+                hpackDecoder.getHeaderEmitter().validateHeaders();
+            } catch (StreamException se) {
+                // The block has been abandoned and any undecoded bytes left in
+                // the buffer would be decoded as part of the next header block
+                // on this connection. Force clearing of the buffer, as
+                // readRstFrame() does.
+                afterHeadersCompleteCleanUp(true);
+                throw se;
+            }
             headersCurrentStream = streamId;
         }
     }
@@ -312,6 +324,8 @@ class Http2Parser {
         output.reset(streamId, errorCode);
         headersCurrentStream = -1;
         headersEndStream = false;
+        // Force clearing of header buffer as there may be data left over
+        afterHeadersCompleteCleanUp(true);
     }
 
 
@@ -440,7 +454,15 @@ class Http2Parser {
 
         if (endOfHeaders) {
             headersCurrentStream = -1;
+            // The headers are validated once complete
             onHeadersComplete(streamId);
+        } else {
+            // Validate the headers so far. If this fails, the remainder of the
+            // header block (which must be sent in CONTINUATION frames for this
+            // stream) is still decoded, and swallowed, so the HPACK state
+            // remains in sync with the client. Any undecoded bytes left in the
+            // buffer are part of that remainder.
+            hpackDecoder.getHeaderEmitter().validateHeaders();
         }
     }
 
@@ -597,17 +619,27 @@ class Http2Parser {
 
 
     protected void onHeadersComplete(int streamId) throws Http2Exception {
-        // Any left over data is a compression error
+        // Any left over data is a compression error. This has to be checked
+        // before the headers are validated. Otherwise a stream error recorded
+        // during decoding (e.g. a header limit) would be reported instead and
+        // the connection, whose HPACK state can no longer be trusted, would
+        // remain in use.
         if (headerReadBuffer.position() > 0) {
             throw new ConnectionException(
                     sm.getString("http2Parser.processFrameHeaders.decodingDataLeft"),
                     Http2Error.COMPRESSION_ERROR);
         }
 
-        // Delay validation (and triggering any exception) until this point
-        // since all the headers still have to be read if a StreamException is
-        // going to be thrown.
-        hpackDecoder.getHeaderEmitter().validateHeaders();
+        try {
+            // Validate the headers once complete
+            hpackDecoder.getHeaderEmitter().validateHeaders();
+        } catch (StreamException se) {
+            // The block is abandoned. The header buffer is known to be empty
+            // but reset the buffer if it was expanded, as happens when a block
+            // completes normally.
+            afterHeadersCompleteCleanUp(false);
+            throw se;
+        }
 
         synchronized (output) {
             output.headersEnd(streamId);
@@ -618,9 +650,21 @@ class Http2Parser {
             }
         }
 
+        // We know from the test above that the buffer is empty so no need to
+        // force it to be cleared
+        afterHeadersCompleteCleanUp(false);
+    }
+
+
+    /*
+     * Clean-up after the completion, or abandonment, of a set of headers.
+     */
+    private void afterHeadersCompleteCleanUp(boolean forceClearBuffer) {
         // Reset size for new request if the buffer was previously expanded
         if (headerReadBuffer.capacity() > Constants.DEFAULT_HEADER_READ_BUFFER_SIZE) {
             headerReadBuffer = ByteBuffer.allocate(Constants.DEFAULT_HEADER_READ_BUFFER_SIZE);
+        } else if (forceClearBuffer) {
+            headerReadBuffer.clear();
         }
     }
 
