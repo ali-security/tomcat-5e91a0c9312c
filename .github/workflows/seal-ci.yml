@@ -1,0 +1,204 @@
+# Seal build & test for Apache Tomcat 9.0.x (Ant build).
+#
+# Upstream has no GitHub Actions CI at this tag; its only CI recipe is .travis.yml
+# (AdoptOpenJDK 8u282, Ant 1.10.11, APR 1.6.x + tomcat-native built from source,
+# `ant test` through .travis/antTest.sh). The test jobs below port that recipe, one job
+# per connector (NIO / NIO2 / APR) because all three in one job do not fit the time budget.
+# The release jar is built in a separate job with `ant package embed-jars`.
+name: seal-ci
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Ant test.name include patterns (space/comma separated); a bare class name TestFoo becomes **/TestFoo.java. Empty runs the full suite."
+        required: false
+        default: ''
+
+jobs:
+  build:
+    name: Build tomcat-embed-core jar
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          # JDK 8 like the release; javac 11 --release 8 orders the constant pool differently.
+          java-version: '8.0.302+8'
+          # No pom.xml in this Ant project; key the (small) Maven cache on the dependency versions file.
+          cache: maven
+          cache-dependency-path: build.properties.default
+      - name: Cache Tomcat build dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/tomcat-build-libs
+          key: tomcat-build-libs-${{ hashFiles('build.properties.default') }}
+      - name: Install Ant 1.10.11
+        run: |
+          # mirrors.netix.net (used by .travis.yml) is gone; archive.apache.org can reset long transfers, so resume and retry
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            curl -fsSL -C - --connect-timeout 30 -o "$RUNNER_TEMP/apache-ant-1.10.11-bin.tar.gz" https://archive.apache.org/dist/ant/binaries/apache-ant-1.10.11-bin.tar.gz && break
+            echo "Ant download attempt $attempt failed, retrying"
+            sleep 10
+          done
+          tar xzf "$RUNNER_TEMP/apache-ant-1.10.11-bin.tar.gz" -C "$RUNNER_TEMP"
+          echo "ANT_HOME=$RUNNER_TEMP/apache-ant-1.10.11" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/apache-ant-1.10.11/bin" >> "$GITHUB_PATH"
+      - name: Build embed jars
+        run: |
+          java -version
+          ant -version
+          # -Dyear=2021: the release year that ends up in the packaged NOTICE/LICENSE headers
+          ant -noinput -Dyear=2021 package embed-jars
+          mkdir -p dist
+          cp output/embed/tomcat-embed-core.jar dist/tomcat-embed-core-9.0.54.jar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tomcat-embed-core
+          path: dist/tomcat-embed-core-9.0.54.jar
+          if-no-files-found: error
+
+  test:
+    name: Test ${{ matrix.connector }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - connector: NIO
+            nio: 'true'
+            nio2: 'false'
+            apr: 'false'
+          - connector: NIO2
+            nio: 'false'
+            nio2: 'true'
+            apr: 'false'
+          - connector: APR
+            nio: 'false'
+            nio2: 'false'
+            apr: 'true'
+    env:
+      JDK_URL: https://github.com/AdoptOpenJDK/openjdk8-binaries/releases/download/jdk8u282-b08/OpenJDK8U-jdk_x64_linux_hotspot_8u282b08.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential automake autoconf libtool-bin tar libapr1-dev
+      - name: Cache JDK 8u282
+        id: jdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/seal-jdk8u282
+          key: adoptopenjdk-8u282-b08-${{ runner.os }}-${{ runner.arch }}
+      - name: Install JDK 8u282 (the JDK .travis.yml tests with)
+        if: steps.jdk-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/seal-jdk8u282
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/jdk.tar.gz" "$JDK_URL"
+          tar xzf "$RUNNER_TEMP/jdk.tar.gz" -C ~/seal-jdk8u282 --strip-components=1
+      - name: Cache Ant 1.10.11
+        id: ant-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/seal-ant-1.10.11
+          key: apache-ant-1.10.11
+      - name: Install Ant 1.10.11
+        if: steps.ant-cache.outputs.cache-hit != 'true'
+        run: |
+          # mirrors.netix.net (used by .travis.yml) is gone; archive.apache.org can reset long transfers, so resume and retry
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            curl -fsSL -C - --connect-timeout 30 -o "$RUNNER_TEMP/apache-ant-1.10.11-bin.tar.gz" https://archive.apache.org/dist/ant/binaries/apache-ant-1.10.11-bin.tar.gz && break
+            echo "Ant download attempt $attempt failed, retrying"
+            sleep 10
+          done
+          mkdir -p ~/seal-ant-1.10.11
+          tar xzf "$RUNNER_TEMP/apache-ant-1.10.11-bin.tar.gz" -C ~/seal-ant-1.10.11 --strip-components=1
+      - name: Set up JDK and Ant
+        run: |
+          echo "JAVA_HOME=$HOME/seal-jdk8u282" >> "$GITHUB_ENV"
+          echo "ANT_HOME=$HOME/seal-ant-1.10.11" >> "$GITHUB_ENV"
+          echo "$HOME/seal-jdk8u282/bin" >> "$GITHUB_PATH"
+          echo "$HOME/seal-ant-1.10.11/bin" >> "$GITHUB_PATH"
+      - name: Cache Tomcat build dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/tomcat-build-libs
+          key: tomcat-build-libs-${{ hashFiles('build.properties.default') }}
+      # Every leg gets tomcat-native, as on Travis: the NIO/NIO2 legs also run the OpenSSL-implementation
+      # variants (e.g. TestSSLHostConfigCompat) and the org.apache.tomcat.jni tests, which need the library.
+      - name: Cache OpenSSL + tomcat-native
+        id: native-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/seal-native
+          key: native-${{ runner.os }}-${{ runner.arch }}-distroapr-tcnative1.2.31-openssl1.1.1l-jdk8u282-v2
+      - name: Build OpenSSL 1.1.1l and tomcat-native 1.2.31
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eux
+          N=$HOME/seal-native
+          mkdir -p $N/src
+          cd $N/src
+          # OpenSSL 1.1.1l: the OpenSSL that tomcat-native 1.2.31 ships with (Travis bionic had 1.1.1);
+          # the runner's OpenSSL 3 is newer than this tomcat-native release.
+          curl -fsSL --retry 5 -o openssl-1.1.1l.tar.gz https://www.openssl.org/source/old/1.1.1/openssl-1.1.1l.tar.gz
+          tar xzf openssl-1.1.1l.tar.gz
+          (cd openssl-1.1.1l && ./config --prefix=$N/openssl-build --openssldir=$N/openssl-build shared && make -j4 && make install_sw)
+          # tomcat-native: the 1.2.31 release source that build.properties.default declares (upstream git main is
+          # 2.x without the APR connector). APR comes from the distro (libapr1-dev): the APR 1.6.x branch that
+          # .travis.yml clones no longer configures under the runner's GCC 14 ("could not determine the size of off_t").
+          curl -fsSL --retry 5 -o tcnative.tar.gz https://archive.apache.org/dist/tomcat/tomcat-connectors/native/1.2.31/source/tomcat-native-1.2.31-src.tar.gz
+          echo "2aaa93f0acf3eb780d39faeda3ece3cf053d3b6e2918462f7183070e8ab32232e035e9062f7c07ceb621006d727d3596d9b4b948f4432b4f625327b72fdb0e49  tcnative.tar.gz" | sha512sum -c -
+          tar xzf tcnative.tar.gz
+          cd tomcat-native-1.2.31-src/native
+          ./configure --with-apr=/usr/bin/apr-1-config --with-java-home=$JAVA_HOME --with-ssl=$N/openssl-build --prefix=$N/tomcat-native-build
+          make -j4
+          make install
+          rm -rf $N/src
+      - name: Configure build.properties (as .travis.yml)
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          yes | cp build.properties.default build.properties
+          echo >> build.properties
+          echo "test.threads=4" >> build.properties
+          echo "test.relaxTiming=true" >> build.properties
+          echo "test.excludePerformance=true" >> build.properties
+          echo "test.openssl.path=/dev/null/openssl" >> build.properties
+          echo "test.apr.loc=$HOME/seal-native/tomcat-native-build/lib" >> build.properties
+          echo "execute.test.nio=${{ matrix.nio }}" >> build.properties
+          echo "execute.test.nio2=${{ matrix.nio2 }}" >> build.properties
+          echo "execute.test.apr=${{ matrix.apr }}" >> build.properties
+          if [ -n "$TEST_FILTER" ]; then
+            patterns=""
+            for tok in $(echo "$TEST_FILTER" | tr ',' ' '); do
+              case "$tok" in
+                */*|*'*'*) patterns="$patterns,$tok" ;;
+                *.java) patterns="$patterns,**/$tok" ;;
+                *) patterns="$patterns,**/${tok##*.}.java" ;;
+              esac
+            done
+            echo "test.name=${patterns#,}" >> build.properties
+          fi
+          tail -n 12 build.properties
+      - name: Regenerate expired test PKI
+        run: bash ./.github/scripts/makeTestCerts.sh
+      - name: Run tests (ant test via .travis/antTest.sh)
+        run: |
+          java -version
+          ant -version
+          export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}:$HOME/seal-native/openssl-build/lib"
+          ant -q clean
+          ./.travis/antTest.sh
+      - name: Failed test output
+        if: failure()
+        run: |
+          if [ -f ant-test.log ]; then tail -n 300 ant-test.log; fi
+          if [ -f test-failures.log ]; then tail -n 3000 test-failures.log; fi
+      - name: Test summary
+        if: always()
+        run: python3 .github/scripts/testSummary.py output/build/logs
