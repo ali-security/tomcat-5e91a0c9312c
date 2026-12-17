@@ -307,6 +307,32 @@ public class TestMapper extends LoggingBaseTest {
     }
 
     @Test
+    public void testMapHostTrailingPeriod() throws Exception {
+        doTestMapHost("iowejoiejfoiew.", "blah7");
+        doTestMapHost("IOWEJOIEJFOIEW.", "blah7");
+        doTestMapHost("qwerty.net.", "blah15");
+        doTestMapHost("foo.net.", "blah16");
+        doTestMapHost("unknown.", "blah3");
+        // Empty host name uses the default host
+        doTestMapHost("", "blah3");
+    }
+
+    private void doTestMapHost(String hostName, String expectedHost) throws Exception {
+        MappingData mappingData = new MappingData();
+        MessageBytes host = MessageBytes.newInstance();
+        host.setString(hostName);
+        MessageBytes uri = MessageBytes.newInstance();
+        uri.setString("/foo/bar/blah/bobou/foo");
+        uri.toChars();
+        uri.getCharChunk().setLimit(-1);
+
+        mapper.map(host, uri, null, mappingData);
+        Assert.assertEquals(expectedHost, mappingData.host.getName());
+        // The host name must not be modified by the mapping
+        Assert.assertEquals(hostName, host.getCharChunk().toString());
+    }
+
+    @Test
     public void testAddRemoveContextVersion() throws Exception {
         final String hostName = "iowejoiejfoiew";
         final int iowPos = 4;
